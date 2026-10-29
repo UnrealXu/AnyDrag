@@ -42,6 +42,10 @@ final class SettingsStore: ObservableObject {
     @Published private(set) var modifiers: ModifierCombination
     @Published private(set) var leftResizeModifier: ModifierCombination
     @Published private(set) var dragEnabled: Bool
+    @Published private(set) var threeFingerDragEnabled: Bool
+    /// The macOS Accessibility three-finger-drag option, re-read whenever the
+    /// window regains focus so the setup hint clears once the user flips it.
+    @Published private(set) var systemThreeFingerDragEnabled: Bool
     @Published private(set) var maximizeEnabled: Bool
     @Published private(set) var tilingEnabled: Bool
     @Published private(set) var resizeTrigger: ResizeTrigger
@@ -58,6 +62,9 @@ final class SettingsStore: ObservableObject {
     @Published private(set) var overlayEdgeSafeEnabled: Bool
     @Published private(set) var middleAction: MiddleAction
     @Published private(set) var centeredSizePercent: Int
+    @Published private(set) var useFixedTitleBarX: Bool
+    @Published private(set) var titleBarLeftInset: CGFloat
+    @Published private(set) var titleBarRightInset: CGFloat
     @Published private(set) var titleBarYOffset: CGFloat
     @Published private(set) var resizeCornerInset: CGFloat
     @Published private(set) var showDebugDot: Bool
@@ -83,6 +90,8 @@ final class SettingsStore: ObservableObject {
         modifiers = engine.modifiers
         leftResizeModifier = engine.leftResizeModifier
         dragEnabled = engine.dragEnabled
+        threeFingerDragEnabled = engine.threeFingerDragEnabled
+        systemThreeFingerDragEnabled = ThreeFingerTouchSource.systemThreeFingerDragEnabled
         maximizeEnabled = engine.maximizeEnabled
         tilingEnabled = engine.tilingEnabled
         resizeTrigger = engine.resizeTrigger
@@ -99,6 +108,9 @@ final class SettingsStore: ObservableObject {
         overlayEdgeSafeEnabled = engine.overlayEdgeSafeEnabled
         middleAction = engine.middleAction
         centeredSizePercent = engine.centeredSizePercent
+        useFixedTitleBarX = engine.useFixedTitleBarX
+        titleBarLeftInset = engine.titleBarLeftInset
+        titleBarRightInset = engine.titleBarRightInset
         titleBarYOffset = engine.titleBarYOffset
         resizeCornerInset = engine.resizeCornerInset
         showDebugDot = engine.showDebugDot
@@ -146,6 +158,13 @@ final class SettingsStore: ObservableObject {
         accessibilityGranted = AXIsProcessTrusted()
         screenRecordingGranted = CGPreflightScreenCaptureAccess()
         launchAtLogin = (SMAppService.mainApp.status == .enabled)
+        systemThreeFingerDragEnabled = ThreeFingerTouchSource.systemThreeFingerDragEnabled
+    }
+
+    /// Jump to System Settings → Accessibility → Pointer Control, where
+    /// "Trackpad Options…" holds the three-finger-drag switch.
+    func openTrackpadDragSettings() {
+        NSWorkspace.shared.open(ThreeFingerTouchSource.systemSettingsURL)
     }
 
     // MARK: Primary modifier
@@ -269,6 +288,10 @@ final class SettingsStore: ObservableObject {
             Analytics.trackPreferenceChanged(key: "bento_tint", value: value.rawValue)
         }
     }
+    func setThreeFingerDragEnabled(_ on: Bool) {
+        setBool(on, key: Preferences.Key.threeFingerDragEnabled, analytics: "three_finger_drag_enabled", current: \.threeFingerDragEnabled, write: { self.engine.threeFingerDragEnabled = $0 }, mirror: { self.threeFingerDragEnabled = $0 })
+        systemThreeFingerDragEnabled = ThreeFingerTouchSource.systemThreeFingerDragEnabled
+    }
     func setTileDragOnly(_ on: Bool)    { setBool(on, key: Preferences.Key.tileDragOnly, analytics: "tile_drag_only", current: \.tileByDirectionDragOnly, write: { self.engine.tileByDirectionDragOnly = $0 }, mirror: { self.tileByDirectionDragOnly = $0 }) }
     func setLinkedResizeEnabled(_ on: Bool)   { setBool(on, key: Preferences.Key.linkedResizeEnabled, analytics: "linked_resize_enabled", current: \.linkedResizeEnabled, write: { self.engine.linkedResizeEnabled = $0 }, mirror: { self.linkedResizeEnabled = $0 }) }
     func setOppositeHalfMode(_ mode: OppositeHalfMode) {
@@ -308,6 +331,32 @@ final class SettingsStore: ObservableObject {
         titleBarYOffset = clamped
         UserDefaults.standard.set(Double(clamped), forKey: Preferences.Key.titleBarYOffset)
     }
+
+    func setUseFixedTitleBarX(_ on: Bool) {
+        engine.useFixedTitleBarX = on
+        useFixedTitleBarX = on
+        UserDefaults.standard.set(on, forKey: Preferences.Key.useFixedTitleBarX)
+    }
+
+    func setTitleBarLeftInset(_ value: CGFloat) {
+        guard value.isFinite else { return }
+        let clamped = value.rounded().clamped(to: Preferences.titleBarLeftInsetRange)
+        engine.titleBarLeftInset = clamped
+        titleBarLeftInset = clamped
+        UserDefaults.standard.set(Double(clamped), forKey: Preferences.Key.titleBarLeftInset)
+    }
+
+    func resetTitleBarLeftInset() { setTitleBarLeftInset(Preferences.defaultTitleBarLeftInset) }
+
+    func setTitleBarRightInset(_ value: CGFloat) {
+        guard value.isFinite else { return }
+        let clamped = value.rounded().clamped(to: Preferences.titleBarRightInsetRange)
+        engine.titleBarRightInset = clamped
+        titleBarRightInset = clamped
+        UserDefaults.standard.set(Double(clamped), forKey: Preferences.Key.titleBarRightInset)
+    }
+
+    func resetTitleBarRightInset() { setTitleBarRightInset(Preferences.defaultTitleBarRightInset) }
 
     func setResizeCornerInset(_ value: CGFloat) {
         let clamped = value.rounded().clamped(to: Preferences.resizeCornerInsetRange)
@@ -490,6 +539,30 @@ final class SettingsStore: ObservableObject {
         commitPerAppOffsets()
     }
 
+    func customizePerAppXInsets(bundleID: String) {
+        guard let idx = perAppOffsets.firstIndex(where: { $0.bundleID == bundleID }) else { return }
+        perAppOffsets[idx].xOffsets = TitleBarXOffsets(left: titleBarLeftInset, right: titleBarRightInset)
+        commitPerAppOffsets()
+    }
+
+    func resetPerAppXInsets(bundleID: String) {
+        guard let idx = perAppOffsets.firstIndex(where: { $0.bundleID == bundleID }) else { return }
+        perAppOffsets[idx].xOffsets = nil
+        commitPerAppOffsets()
+    }
+
+    func setPerAppXInset(bundleID: String, left: Bool, value: CGFloat) {
+        guard value.isFinite,
+              let idx = perAppOffsets.firstIndex(where: { $0.bundleID == bundleID }) else { return }
+        var offsets = perAppOffsets[idx].xOffsets
+            ?? TitleBarXOffsets(left: titleBarLeftInset, right: titleBarRightInset)
+        let range = left ? Preferences.titleBarLeftInsetRange : Preferences.titleBarRightInsetRange
+        let clamped = value.rounded().clamped(to: range)
+        if left { offsets.left = clamped } else { offsets.right = clamped }
+        perAppOffsets[idx].xOffsets = offsets
+        commitPerAppOffsets()
+    }
+
     func removePerAppOffset(bundleID: String) {
         guard perAppOffsets.contains(where: { $0.bundleID == bundleID }) else { return }
         perAppOffsets.removeAll { $0.bundleID == bundleID }
@@ -503,6 +576,9 @@ final class SettingsStore: ObservableObject {
             uniquingKeysWith: { _, last in last }
         )
         engine.setPerAppTitleBarYOffsets(map)
+        engine.setPerAppTitleBarXOffsets(Dictionary(
+            perAppOffsets.compactMap { item in item.xOffsets.map { (item.bundleID, $0) } },
+            uniquingKeysWith: { _, last in last }))
     }
 
     /// Best-effort icon for a bundle id: running instance, then on-disk bundle,

@@ -222,6 +222,18 @@ final class DragEngine {
     /// listening and the liveness watchdog; consulted via `isHeld` on the tap
     /// thread. Active only while `.hyper` is selected.
     let hyperCapslockSource = HyperCapslockCapsHoldSource()
+    /// Three fingers resting on the trackpad at a left mouse-down count as the
+    /// primary modifier for the left-button gestures (move; double-press
+    /// maximize). Rides on the macOS Accessibility three-finger-drag option,
+    /// which emits the gesture as an ordinary left drag — see
+    /// `ThreeFingerTouchSource`. Off by default: it claims every three-finger
+    /// drag that starts on a window, including text selection.
+    var threeFingerDragEnabled: Bool = false {
+        didSet { threeFingerSource.setEnabled(threeFingerDragEnabled) }
+    }
+    /// Contact-count source behind `threeFingerDragEnabled`; consulted via
+    /// `isHeld` on the tap thread, toggled on main like the Hyper source.
+    let threeFingerSource = ThreeFingerTouchSource()
     var dragEnabled: Bool = true
     var maximizeEnabled: Bool = true
     var tilingEnabled: Bool = true
@@ -312,6 +324,21 @@ final class DragEngine {
     var titleBarYOffset: CGFloat {
         get { strategy.titleBarYOffset }
         set { strategy.titleBarYOffset = newValue }
+    }
+
+    var useFixedTitleBarX: Bool {
+        get { strategy.useFixedTitleBarX }
+        set { strategy.useFixedTitleBarX = newValue }
+    }
+
+    var titleBarLeftInset: CGFloat {
+        get { strategy.titleBarLeftInset }
+        set { strategy.titleBarLeftInset = newValue }
+    }
+
+    var titleBarRightInset: CGFloat {
+        get { strategy.titleBarRightInset }
+        set { strategy.titleBarRightInset = newValue }
     }
 
     var resizeCornerInset: CGFloat {
@@ -436,6 +463,8 @@ final class DragEngine {
     /// back to the global `strategy.titleBarYOffset`. Recomputed on main
     /// whenever the list changes or any app launches/terminates — sharing the
     /// same NSWorkspace observers as the blacklist.
+    private var perAppTitleBarXOffsetsByBundleID: [String: TitleBarXOffsets] = [:]
+    private let perAppTitleBarXOffsetPids = OSAllocatedUnfairLock<[pid_t: TitleBarXOffsets]>(initialState: [:])
     private var perAppTitleBarYOffsetsByBundleID: [String: CGFloat] = [:]
     private let perAppTitleBarYOffsetPids = OSAllocatedUnfairLock<[pid_t: CGFloat]>(initialState: [:])
 
@@ -650,7 +679,7 @@ final class DragEngine {
         startBackstopTimer()
 
         Self.log.info("start(): tap created OK")
-        Self.log.info("config: modifier=\(self.modifiers.symbol) drag=\(self.dragEnabled) max=\(self.maximizeEnabled) tile=\(self.tilingEnabled) resizeTrigger=\(self.resizeTrigger.rawValue)/\(self.leftResizeModifier.symbol) middle=\(self.middleAction.rawValue) tileDragOnly=\(self.tileByDirectionDragOnly) linkedResize=\(self.linkedResizeEnabled) overlayEdgeSafe=\(self.overlayEdgeSafeEnabled) yOffset=\(self.strategy.titleBarYOffset) perAppYOffsets=\(self.perAppTitleBarYOffsetsByBundleID.count) debugDot=\(self.strategy.showDebugDot)")
+        Self.log.info("config: modifier=\(self.modifiers.symbol) drag=\(self.dragEnabled) threeFinger=\(self.threeFingerDragEnabled) max=\(self.maximizeEnabled) tile=\(self.tilingEnabled) resizeTrigger=\(self.resizeTrigger.rawValue)/\(self.leftResizeModifier.symbol) middle=\(self.middleAction.rawValue) tileDragOnly=\(self.tileByDirectionDragOnly) linkedResize=\(self.linkedResizeEnabled) overlayEdgeSafe=\(self.overlayEdgeSafeEnabled) yOffset=\(self.strategy.titleBarYOffset) fixedTitleBarX=\(self.strategy.useFixedTitleBarX) leftInset=\(self.strategy.titleBarLeftInset) rightInset=\(self.strategy.titleBarRightInset) perAppYOffsets=\(self.perAppTitleBarYOffsetsByBundleID.count) perAppXOffsets=\(self.perAppTitleBarXOffsetsByBundleID.count) debugDot=\(self.strategy.showDebugDot)")
     }
 
     func stop() {
@@ -1125,6 +1154,13 @@ final class DragEngine {
         if matchesLeftResizeModifier(event.flags) {
             return beginLeftResize(event: event)
         }
+        // Three fingers + the resize modifier resize instead of move, through
+        // the same left-button resize path — the gesture *is* a left drag.
+        let threeFingerPress = threeFingerPressed()
+        if threeFingerPress && matchesThreeFingerResizeModifier(event.flags) {
+            Self.log.info("three-finger resize press at (\(Int(event.location.x)), \(Int(event.location.y))) keys=\(self.leftResizeModifier.symbol)")
+            return beginLeftResize(event: event)
+        }
 
         // Not a left-resize press. A leftMouseDown can't be continuing an
         // in-flight gesture (the button was up), so a resize strategy still
@@ -1153,9 +1189,15 @@ final class DragEngine {
         // Check if the configured modifier key is held.
         // We also allow an extra Option key for non-Option shortcuts so
         // macOS native tiling can still kick in during an AnyDrag drag.
-        guard matchesConfiguredModifier(event.flags) else {
+        // Three fingers on the trackpad stand in for the modifier when that
+        // option is on (left button only — the system's three-finger drag
+        // never produces a right or middle press).
+        guard threeFingerPress || matchesConfiguredModifier(event.flags) else {
             logModifierMiss(flags: event.flags, button: "left")
             return Unmanaged.passUnretained(event)
+        }
+        if threeFingerPress {
+            Self.log.info("three-finger press at (\(Int(event.location.x)), \(Int(event.location.y)))")
         }
 
         let screenPoint = event.location
@@ -1217,6 +1259,7 @@ final class DragEngine {
             windowFrame: windowInfo.frame,
             event: event,
             titleBarYOffset: offset,
+            titleBarXOffsets: perAppTitleBarXOffsetPids.withLock { $0[windowInfo.pid] },
             visibleTopInset: probe.inset,
             activateApp: probe.hasTitleBar,
             debugCaption: probe.summary
@@ -1595,6 +1638,7 @@ final class DragEngine {
                 event: event,
                 rewriteToLeftButton: true,
                 titleBarYOffset: middleOffset,
+                titleBarXOffsets: perAppTitleBarXOffsetPids.withLock { $0[windowInfo.pid] },
                 visibleTopInset: middleProbe.inset,
                 activateApp: middleProbe.hasTitleBar,
                 debugCaption: middleProbe.summary
@@ -2269,6 +2313,34 @@ final class DragEngine {
         // Allow base shortcut + Option so users can combine AnyDrag with
         // the macOS "Hold Option key while dragging windows to tile" feature.
         return activeModifiers == targetModifiers.union(.maskAlternate)
+    }
+
+    /// Virtual modifier for the three-finger drag: the option is on, "Drag
+    /// window" is on (Settings greys the toggle out without it, so the engine
+    /// must agree or a three-finger double-press would still maximize), a
+    /// primary modifier is configured (an empty selection means "AnyDrag is
+    /// off" and should stay off), and the trackpad reports three contacts
+    /// right now. Only needs to hold at the instant of mouse-down, same as
+    /// Hyper: the system's drag-lock lets fingers lift mid-drag and the
+    /// strategy doesn't care.
+    private func threeFingerPressed() -> Bool {
+        threeFingerDragEnabled && dragEnabled && !modifiers.isEmpty && threeFingerSource.isHeld
+    }
+
+    /// Three-finger counterpart of `matchesLeftResizeModifier`: with three
+    /// fingers down, holding exactly the left-drag resize modifier resizes
+    /// instead of moving. Unlike the keyboard path it doesn't need the
+    /// left-drag trigger — a right-drag user has no other way to resize by
+    /// touch — but "Off" still means off. The augment must be valid for the
+    /// base so the move and resize gestures can't collide.
+    private func matchesThreeFingerResizeModifier(_ flags: CGEventFlags) -> Bool {
+        guard resizeTrigger != .off, !modifiers.isEmpty else { return false }
+        let augment = leftResizeModifier
+        guard augment.isValidAugment(for: modifiers) else { return false }
+        let augmentFlags = augment.eventFlags
+        guard !augmentFlags.isEmpty else { return false }
+        let active = flags.subtracting(.maskNonCoalesced).intersection(Self.relevantModifierMask)
+        return active == augmentFlags
     }
 
     /// True while the configured primary modifier is still physically held.
@@ -2989,22 +3061,26 @@ final class DragEngine {
         recomputePerAppTitleBarYOffsetPids()
     }
 
-    /// Recompute which running pids have a custom offset. Main thread only —
-    /// reads NSWorkspace and writes the lock. Costs nothing when the map is
-    /// empty, keeping the feature free for users who never set it.
+    func setPerAppTitleBarXOffsets(_ map: [String: TitleBarXOffsets]) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        perAppTitleBarXOffsetsByBundleID = map
+        recomputePerAppTitleBarYOffsetPids()
+    }
+
+    /// Refresh both per-app maps on settings changes and app launch/termination.
+    /// The event tap only reads the derived PID maps; no Launch Services there.
     private func recomputePerAppTitleBarYOffsetPids() {
-        guard !perAppTitleBarYOffsetsByBundleID.isEmpty else {
-            perAppTitleBarYOffsetPids.withLock { $0 = [:] }
-            return
-        }
-        var map = [pid_t: CGFloat]()
-        for app in NSWorkspace.shared.runningApplications {
-            if let bundleID = app.bundleIdentifier,
-               let offset = perAppTitleBarYOffsetsByBundleID[bundleID] {
-                map[app.processIdentifier] = offset
+        var yMap = [pid_t: CGFloat]()
+        var xMap = [pid_t: TitleBarXOffsets]()
+        if !perAppTitleBarYOffsetsByBundleID.isEmpty || !perAppTitleBarXOffsetsByBundleID.isEmpty {
+            for app in NSWorkspace.shared.runningApplications {
+                guard let bundleID = app.bundleIdentifier else { continue }
+                yMap[app.processIdentifier] = perAppTitleBarYOffsetsByBundleID[bundleID]
+                xMap[app.processIdentifier] = perAppTitleBarXOffsetsByBundleID[bundleID]
             }
         }
-        perAppTitleBarYOffsetPids.withLock { $0 = map }
+        perAppTitleBarYOffsetPids.withLock { $0 = yMap }
+        perAppTitleBarXOffsetPids.withLock { $0 = xMap }
     }
 
     /// The effective title-bar Y offset for a window owned by `pid`: the app's
